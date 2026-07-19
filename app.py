@@ -9,21 +9,24 @@ import time
 # 1. 화면 기본 설정
 st.set_page_config(page_title="AI 스마트 주차장", layout="wide")
 
-# 2. 새로고침(F5) 방어 전역 시스템 상태
-class PersistentParkingState:
+# 2. [공유 메모리] 주차장 전체 잔여 공간 (모든 접속자가 공유)
+class ParkingLot:
     def __init__(self):
         self.b_spaces = 15
         self.c_spaces = 15
-        self.parking_active = False
-        self.parked_zone = None
-        self.start_time = None
-        self.vehicle_type = None
 
 @st.cache_resource
-def get_global_state():
-    return PersistentParkingState()
+def get_parking_lot():
+    return ParkingLot()
 
-state = get_global_state()
+lot = get_parking_lot()
+
+# 3. [개별 메모리] 내 기기의 스캐너 및 타이머 상태 (폰/PC마다 다름)
+if 'parking_active' not in st.session_state:
+    st.session_state.parking_active = False
+    st.session_state.parked_zone = None
+    st.session_state.start_time = None
+    st.session_state.vehicle_type = None
 
 # 로컬 이미지 변환 함수
 @st.cache_data
@@ -41,7 +44,7 @@ try:
 except FileNotFoundError:
     bg_style = "background-color: #0b0c10;"
 
-# 3. 커스텀 CSS (📱 모바일 반응형 UI 추가)
+# 4. 커스텀 CSS (모바일 반응형 포함)
 st.markdown(f"""
     <style>
     .stApp {{
@@ -51,7 +54,6 @@ st.markdown(f"""
         background-position: top;
     }}
     
-    /* 기본 PC 화면용 디자인 */
     .block-container {{
         background-color: rgba(20, 24, 33, 0.88);
         backdrop-filter: blur(12px);
@@ -89,28 +91,20 @@ st.markdown(f"""
         font-weight: bold;
     }}
 
-    /* 📱 모바일 환경 최적화 (화면 너비 768px 이하일 때 자동 적용) */
     @media (max-width: 768px) {{
         .block-container {{
-            padding: 1.2rem; /* 여백을 줄여서 모바일 화면을 넓게 씁니다 */
+            padding: 1.2rem;
             margin-top: 1vh;
             border-radius: 10px;
         }}
-        .main-title {{
-            font-size: 1.8rem !important; /* 모바일에서 제목 크기 축소 */
-        }}
-        .zone-info-box {{
-            font-size: 0.9rem; /* 안내 문구 크기 조절 */
-            padding: 8px;
-        }}
-        [data-testid="stMetricValue"] {{
-            font-size: 1.8rem !important; /* 대시보드 숫자 크기 축소 */
-        }}
+        .main-title {{ font-size: 1.8rem !important; }}
+        .zone-info-box {{ font-size: 0.9rem; padding: 8px; }}
+        [data-testid="stMetricValue"] {{ font-size: 1.8rem !important; }}
     }}
     </style>
 """, unsafe_allow_html=True)
 
-# 4. AI 모델 설정
+# 5. AI 모델 설정
 class_names = ['sedan', 'suv']  
 
 @st.cache_resource
@@ -130,7 +124,7 @@ transform = transforms.Compose([
     transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
 ])
 
-# 5. 헤더 타이틀 및 구역 정보
+# 6. 헤더 타이틀 및 구역 정보
 st.markdown("<h1 class='main-title'>🚗 AI 스마트 주차 관제 시스템</h1>", unsafe_allow_html=True)
 st.write("")
 
@@ -142,28 +136,28 @@ with intro_col2:
 
 st.write("---")
 
-# 6. 실시간 대시보드
+# 7. 실시간 대시보드 (모두가 공유하는 데이터)
 m1, m2, m3 = st.columns(3)
-total_spaces = state.b_spaces + state.c_spaces
+total_spaces = lot.b_spaces + lot.c_spaces
 with m1:
     st.metric(label="📊 전체 잔여 주차면", value=f"{total_spaces} 면")
 with m2:
-    st.metric(label="🚗 Sector B (세단)", value=f"{state.b_spaces} / 15 면")
+    st.metric(label="🚗 Sector B (세단)", value=f"{lot.b_spaces} / 15 면")
 with m3:
-    st.metric(label="🚙 Sector C (SUV)", value=f"{state.c_spaces} / 15 면")
+    st.metric(label="🚙 Sector C (SUV)", value=f"{lot.c_spaces} / 15 면")
 
 st.write("---")
 
-# 7. UI 분기 및 로직 처리
-if state.parking_active:
+# 8. 개별 접속자 화면 분기 (내 폰의 상태만 확인)
+if st.session_state.parking_active:
     st.markdown("## 🛑 실시간 차량 주차 관리 단말기")
     
     panel_col1, panel_col2 = st.columns(2)
     with panel_col1:
-        st.success(f"✅ 차량 관제 승인: **{state.vehicle_type.upper()}**")
-        st.info(f"🅿️ 배정 구역 입차 완료: **Sector {state.parked_zone}**")
+        st.success(f"✅ 차량 관제 승인: **{st.session_state.vehicle_type.upper()}**")
+        st.info(f"🅿️ 배정 구역 입차 완료: **Sector {st.session_state.parked_zone}**")
         
-        elapsed_seconds = int(time.time() - state.start_time)
+        elapsed_seconds = int(time.time() - st.session_state.start_time)
         mins, secs = divmod(elapsed_seconds, 60)
         
         st.metric(label="⏱️ 주차 경과 시간", value=f"{mins:02d}분 {secs:02d}초")
@@ -173,15 +167,17 @@ if state.parking_active:
         st.write("차량이 구역을 점유 중입니다. 출차 시 아래 버튼을 눌러 공간을 복구하세요.")
         
         if st.button("🚨 주차 종료 (출차)", type="primary", use_container_width=True):
-            if state.parked_zone == 'B':
-                state.b_spaces = min(15, state.b_spaces + 1)
-            elif state.parked_zone == 'C':
-                state.c_spaces = min(15, state.c_spaces + 1)
+            # 출차 시 전역 공간 복구
+            if st.session_state.parked_zone == 'B':
+                lot.b_spaces = min(15, lot.b_spaces + 1)
+            elif st.session_state.parked_zone == 'C':
+                lot.c_spaces = min(15, lot.c_spaces + 1)
             
-            state.parking_active = False
-            state.parked_zone = None
-            state.start_time = None
-            state.vehicle_type = None
+            # 내 폰의 세션 초기화
+            st.session_state.parking_active = False
+            st.session_state.parked_zone = None
+            st.session_state.start_time = None
+            st.session_state.vehicle_type = None
             st.rerun()
 
     time.sleep(1)
@@ -226,20 +222,21 @@ else:
                 
                 if predicted_class == 'sedan':
                     target_zone = 'B'
-                    if state.b_spaces > 0:
-                        state.b_spaces -= 1
+                    if lot.b_spaces > 0:
+                        lot.b_spaces -= 1
                         can_park = True
                 elif predicted_class == 'suv':
                     target_zone = 'C'
-                    if state.c_spaces > 0:
-                        state.c_spaces -= 1
+                    if lot.c_spaces > 0:
+                        lot.c_spaces -= 1
                         can_park = True
 
                 if can_park:
-                    state.parking_active = True
-                    state.parked_zone = target_zone
-                    state.vehicle_type = predicted_class
-                    state.start_time = time.time()
+                    # 전역 공간 확인 후 내 폰 세션 락(Lock)
+                    st.session_state.parking_active = True
+                    st.session_state.parked_zone = target_zone
+                    st.session_state.vehicle_type = predicted_class
+                    st.session_state.start_time = time.time()
                     st.rerun()
                 else:
                     st.error(f"❌ 진입 불가능: Sector {target_zone}의 주차 공간이 만차 상태입니다.")
