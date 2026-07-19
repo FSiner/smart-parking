@@ -5,15 +5,35 @@ from torchvision import models, transforms
 from PIL import Image
 import base64
 import time
+import threading
+import streamlit.components.v1 as components
 
 # 1. 화면 기본 설정
 st.set_page_config(page_title="AI 스마트 주차장", layout="wide")
 
-# 2. [공유 메모리] 주차장 전체 잔여 공간 (모든 접속자가 공유)
+# 2. [공유 메모리] 동시성 제어(Lock)가 적용된 주차장 객체
 class ParkingLot:
     def __init__(self):
         self.b_spaces = 15
         self.c_spaces = 15
+        self.lock = threading.Lock() # 동시에 여러 명이 입차할 때 꼬이지 않도록 락 추가
+
+    def park(self, zone):
+        with self.lock:
+            if zone == 'B' and self.b_spaces > 0:
+                self.b_spaces -= 1
+                return True
+            elif zone == 'C' and self.c_spaces > 0:
+                self.c_spaces -= 1
+                return True
+            return False
+
+    def leave(self, zone):
+        with self.lock:
+            if zone == 'B':
+                self.b_spaces = min(15, self.b_spaces + 1)
+            elif zone == 'C':
+                self.c_spaces = min(15, self.c_spaces + 1)
 
 @st.cache_resource
 def get_parking_lot():
@@ -21,7 +41,7 @@ def get_parking_lot():
 
 lot = get_parking_lot()
 
-# 3. [개별 메모리] 내 기기의 스캐너 및 타이머 상태 (폰/PC마다 다름)
+# 3. [개별 메모리] 내 기기의 스캐너 및 타이머 상태
 if 'parking_active' not in st.session_state:
     st.session_state.parking_active = False
     st.session_state.parked_zone = None
@@ -44,7 +64,7 @@ try:
 except FileNotFoundError:
     bg_style = "background-color: #0b0c10;"
 
-# 4. 커스텀 CSS (모바일 반응형 포함)
+# 4. 커스텀 CSS
 st.markdown(f"""
     <style>
     .stApp {{
@@ -53,7 +73,6 @@ st.markdown(f"""
         background-repeat: no-repeat;
         background-position: top;
     }}
-    
     .block-container {{
         background-color: rgba(20, 24, 33, 0.88);
         backdrop-filter: blur(12px);
@@ -63,9 +82,7 @@ st.markdown(f"""
         border: 1px solid rgba(102, 252, 241, 0.25);
         margin-top: 4vh;
     }}
-
     h1, h2, h3, p, span, div {{ color: #e0e6ed !important; }}
-    
     .main-title {{ 
         color: #66fcf1 !important; 
         text-align: center; 
@@ -73,7 +90,6 @@ st.markdown(f"""
         text-shadow: 0 0 15px rgba(102, 252, 241, 0.6); 
         margin-bottom: 5px;
     }}
-    
     .zone-info-box {{
         background-color: rgba(69, 162, 158, 0.15);
         border: 1px dashed #66fcf1;
@@ -84,19 +100,13 @@ st.markdown(f"""
         font-size: 1.1rem;
         margin-bottom: 10px;
     }}
-    
     [data-testid="stMetricValue"] {{
         color: #66fcf1 !important;
         font-size: 2.3rem !important;
         font-weight: bold;
     }}
-
     @media (max-width: 768px) {{
-        .block-container {{
-            padding: 1.2rem;
-            margin-top: 1vh;
-            border-radius: 10px;
-        }}
+        .block-container {{ padding: 1.2rem; margin-top: 1vh; border-radius: 10px; }}
         .main-title {{ font-size: 1.8rem !important; }}
         .zone-info-box {{ font-size: 0.9rem; padding: 8px; }}
         [data-testid="stMetricValue"] {{ font-size: 1.8rem !important; }}
@@ -107,22 +117,50 @@ st.markdown(f"""
 # 5. AI 모델 설정
 class_names = ['sedan', 'suv']  
 
+# 5-1. 차량 여부 검증용 범용 모델 (ImageNet)
 @st.cache_resource
-def load_model():
+def load_validator_model():
+    # 범용 사물 인식 모델 로드
+    weights = models.MobileNet_V2_Weights.DEFAULT
+    validator = models.mobilenet_v2(weights=weights)
+    validator.eval()
+    return validator
+
+# 5-2. 세단/SUV 분류 커스텀 모델
+@st.cache_resource
+def load_custom_model():
     model = models.mobilenet_v2(weights=None)
     num_ftrs = model.classifier[1].in_features
     model.classifier[1] = nn.Linear(num_ftrs, len(class_names))
-    model.load_state_dict(torch.load('parking_model.pth', map_location=torch.device('cpu')))
+    try:
+        model.load_state_dict(torch.load('parking_model.pth', map_location=torch.device('cpu')))
+    except FileNotFoundError:
+        st.error("⚠️ 'parking_model.pth' 파일을 찾을 수 없습니다. 모델을 준비해주세요.")
     model.eval()
     return model
 
-model = load_model()
+validator_model = load_validator_model()
+custom_model = load_custom_model()
 
 transform = transforms.Compose([
     transforms.Resize((224, 224)),
     transforms.ToTensor(),
     transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
 ])
+
+# 자동차 관련 ImageNet 클래스 ID (세단, SUV, 픽업트럭, 미니밴, 경찰차, 택시 등)
+CAR_CLASSES = {436, 468, 511, 575, 609, 627, 656, 675, 705, 717, 734, 751, 817, 864}
+
+def is_valid_car(tensor_img):
+    with torch.no_grad():
+        out = validator_model(tensor_img)
+        prob = torch.nn.functional.softmax(out[0], dim=0)
+        # 상위 3개의 예측 결과 중 하나라도 자동차 카테고리에 속하는지 확인
+        top_prob, top_catid = torch.topk(prob, 3)
+        for catid in top_catid:
+            if catid.item() in CAR_CLASSES:
+                return True
+    return False
 
 # 6. 헤더 타이틀 및 구역 정보
 st.markdown("<h1 class='main-title'>🚗 AI 스마트 주차 관제 시스템</h1>", unsafe_allow_html=True)
@@ -136,7 +174,7 @@ with intro_col2:
 
 st.write("---")
 
-# 7. 실시간 대시보드 (모두가 공유하는 데이터)
+# 7. 실시간 대시보드
 m1, m2, m3 = st.columns(3)
 total_spaces = lot.b_spaces + lot.c_spaces
 with m1:
@@ -148,7 +186,7 @@ with m3:
 
 st.write("---")
 
-# 8. 개별 접속자 화면 분기 (내 폰의 상태만 확인)
+# 8. 개별 접속자 화면 분기
 if st.session_state.parking_active:
     st.markdown("## 🛑 실시간 차량 주차 관리 단말기")
     
@@ -157,21 +195,34 @@ if st.session_state.parking_active:
         st.success(f"✅ 차량 관제 승인: **{st.session_state.vehicle_type.upper()}**")
         st.info(f"🅿️ 배정 구역 입차 완료: **Sector {st.session_state.parked_zone}**")
         
-        elapsed_seconds = int(time.time() - st.session_state.start_time)
-        mins, secs = divmod(elapsed_seconds, 60)
-        
-        st.metric(label="⏱️ 주차 경과 시간", value=f"{mins:02d}분 {secs:02d}초")
+        # [개선] JS 기반 프론트엔드 타이머 (서버 부하 및 무한 새로고침 제거)
+        js_timer = f"""
+        <div style="font-family: sans-serif;">
+            <div style="font-size: 14px; color: #e0e6ed; margin-bottom: 4px;">⏱️ 주차 경과 시간</div>
+            <div id="timer" style="font-size: 2.3rem; font-weight: bold; color: #66fcf1;">계산 중...</div>
+        </div>
+        <script>
+            var startTime = {st.session_state.start_time} * 1000;
+            setInterval(function() {{
+                var now = new Date().getTime();
+                var distance = Math.floor((now - startTime) / 1000);
+                var mins = Math.floor(distance / 60);
+                var secs = distance % 60;
+                document.getElementById("timer").innerHTML = 
+                    (mins < 10 ? "0" : "") + mins + "분 " + 
+                    (secs < 10 ? "0" : "") + secs + "초";
+            }}, 1000);
+        </script>
+        """
+        components.html(js_timer, height=80)
 
     with panel_col2:
         st.markdown("### 🛠️ 출차 및 시스템 제어")
         st.write("차량이 구역을 점유 중입니다. 출차 시 아래 버튼을 눌러 공간을 복구하세요.")
         
         if st.button("🚨 주차 종료 (출차)", type="primary", use_container_width=True):
-            # 출차 시 전역 공간 복구
-            if st.session_state.parked_zone == 'B':
-                lot.b_spaces = min(15, lot.b_spaces + 1)
-            elif st.session_state.parked_zone == 'C':
-                lot.c_spaces = min(15, lot.c_spaces + 1)
+            # 출차 처리 (Lock 적용)
+            lot.leave(st.session_state.parked_zone)
             
             # 내 폰의 세션 초기화
             st.session_state.parking_active = False
@@ -179,9 +230,6 @@ if st.session_state.parking_active:
             st.session_state.start_time = None
             st.session_state.vehicle_type = None
             st.rerun()
-
-    time.sleep(1)
-    st.rerun()
 
 else:
     col1, col2 = st.columns(2)
@@ -210,35 +258,33 @@ else:
             
             with st.spinner('인공지능 알고리즘 연산 중...'):
                 img_tensor = transform(image).unsqueeze(0)
-                with torch.no_grad():
-                    outputs = model(img_tensor)
-                    probabilities = torch.nn.functional.softmax(outputs[0], dim=0)
-                    confidence, predicted_idx = torch.max(probabilities, 0)
                 
-                predicted_class = class_names[predicted_idx.item()]
-                
-                can_park = False
-                target_zone = None
-                
-                if predicted_class == 'sedan':
-                    target_zone = 'B'
-                    if lot.b_spaces > 0:
-                        lot.b_spaces -= 1
-                        can_park = True
-                elif predicted_class == 'suv':
-                    target_zone = 'C'
-                    if lot.c_spaces > 0:
-                        lot.c_spaces -= 1
-                        can_park = True
-
-                if can_park:
-                    # 전역 공간 확인 후 내 폰 세션 락(Lock)
-                    st.session_state.parking_active = True
-                    st.session_state.parked_zone = target_zone
-                    st.session_state.vehicle_type = predicted_class
-                    st.session_state.start_time = time.time()
-                    st.rerun()
+                # 1단계: 사진이 자동차인지 사전 검증
+                if not is_valid_car(img_tensor):
+                    st.error("🚨 오류: 자동차가 아닙니다! 올바른 차량 사진을 업로드해주세요.")
                 else:
-                    st.error(f"❌ 진입 불가능: Sector {target_zone}의 주차 공간이 만차 상태입니다.")
+                    # 2단계: 자동차가 맞다면 세단/SUV 분류 시작
+                    with torch.no_grad():
+                        outputs = custom_model(img_tensor)
+                        probabilities = torch.nn.functional.softmax(outputs[0], dim=0)
+                        confidence, predicted_idx = torch.max(probabilities, 0)
+                    
+                    predicted_class = class_names[predicted_idx.item()]
+                    
+                    target_zone = 'B' if predicted_class == 'sedan' else 'C'
+                    
+                    # Lock이 적용된 전역 공간 차감 로직 실행
+                    if lot.park(target_zone):
+                        st.session_state.parking_active = True
+                        st.session_state.parked_zone = target_zone
+                        st.session_state.vehicle_type = predicted_class
+                        st.session_state.start_time = time.time()
+                        
+                        # [개선] 메모리 누수 방지를 위한 Tensor 삭제
+                        del img_tensor, outputs 
+                        st.rerun()
+                    else:
+                        st.error(f"❌ 진입 불가능: Sector {target_zone}의 주차 공간이 만차 상태입니다.")
+                        del img_tensor
         else:
             st.write("차량 데이터가 감지되지 않았습니다. 좌측 스캐너에 차량을 인식시켜 주십시오.")
